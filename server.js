@@ -12,6 +12,42 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 3000;
 app.set('trust proxy', 1);
+
+// ─── Google Cloud Storage sync ───────────────────────────────────────────────
+const { Storage } = require('@google-cloud/storage');
+const storage = new Storage();
+const BUCKET_NAME = process.env.GCS_BUCKET || 'quantumbot-storage';
+const bucket = storage.bucket(BUCKET_NAME);
+
+const SYNCED_FILES = ['config.json', 'knowledge.txt', 'database.json', 'logs.json', 'uploads_meta.json'];
+
+async function downloadFromGCS(filename) {
+  try {
+    const localPath = path.join(__dirname, filename);
+    await bucket.file(filename).download({ destination: localPath });
+    console.log(`✅ Downloaded ${filename} from GCS`);
+  } catch (err) {
+    console.log(`ℹ️ ${filename} belum ada di GCS (normal untuk pertama kali)`);
+  }
+}
+
+async function uploadToGCS(filename) {
+  try {
+    const localPath = path.join(__dirname, filename);
+    if (fs.existsSync(localPath)) {
+      await bucket.upload(localPath, { destination: filename });
+    }
+  } catch (err) {
+    console.error(`❌ Gagal upload ${filename} ke GCS:`, err.message);
+  }
+}
+
+async function syncAllFromGCS() {
+  for (const f of SYNCED_FILES) {
+    await downloadFromGCS(f);
+  }
+}
+
 // ─── Config file (auto-create jika belum ada) ────────────────────────────────
 const CONFIG_PATH    = path.join(__dirname, 'config.json');
 const KNOWLEDGE_PATH = path.join(__dirname, 'knowledge.txt');
@@ -32,12 +68,14 @@ function readDB() {
   if (!fs.existsSync(DB_PATH)) {
     fs.writeFileSync(DB_PATH, JSON.stringify(DEFAULT_DB, null, 2), 'utf8');
     console.log('✅ database.json dibuat dengan nilai default.');
+    uploadToGCS('database.json');
   }
   return JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
 }
 
 function writeDB(data) {
   fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2), 'utf8');
+  uploadToGCS('database.json');
 }
 
 // ─── Uploads meta helpers ─────────────────────────────────────────────────────
@@ -48,18 +86,21 @@ function readUploadsMeta() {
 
 function writeUploadsMeta(data) {
   fs.writeFileSync(UPLOADS_META_PATH, JSON.stringify(data, null, 2), 'utf8');
+  uploadToGCS('uploads_meta.json');
 }
 
 // ─── Logs helpers ─────────────────────────────────────────────────────────────
 function readLogs() {
   if (!fs.existsSync(LOGS_PATH)) {
     fs.writeFileSync(LOGS_PATH, JSON.stringify([], null, 2), 'utf8');
+    uploadToGCS('logs.json');
   }
   return JSON.parse(fs.readFileSync(LOGS_PATH, 'utf8'));
 }
 
 function writeLogs(data) {
   fs.writeFileSync(LOGS_PATH, JSON.stringify(data, null, 2), 'utf8');
+  uploadToGCS('logs.json');
 }
 
 // ─── Single-device session tracker ───────────────────────────────────────────
@@ -110,12 +151,14 @@ function readConfig() {
   if (!fs.existsSync(CONFIG_PATH)) {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf8');
     console.log('✅ config.json dibuat dengan nilai default.');
+    uploadToGCS('config.json');
   }
   return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
 }
 
 function writeConfig(data) {
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(data, null, 2), 'utf8');
+  uploadToGCS('config.json');
 }
 
 // ─── Middleware ───────────────────────────────────────────────────────────────
@@ -140,7 +183,6 @@ app.use(helmet({
 // Hanya izinkan request dari origin yang sama (no CORS untuk browser lain)
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  // Jika ada origin header dan bukan same-origin, tolak
   if (origin) {
     const host = req.headers.host;
     const originHost = new URL(origin).host;
@@ -163,10 +205,10 @@ app.use(session({
   resave: false,
   saveUninitialized: false,
   cookie: {
-    secure: false,           // set true jika pakai HTTPS
-    httpOnly: true,          // cegah akses cookie dari JavaScript
-    sameSite: 'strict',      // cegah CSRF lintas domain
-    maxAge: 1000 * 60 * 60 * 2 // 2 jam
+    secure: false,
+    httpOnly: true,
+    sameSite: 'strict',
+    maxAge: 1000 * 60 * 60 * 2
   }
 }));
 
@@ -202,18 +244,14 @@ app.post('/api/login', loginLimiter, async (req, res) => {
   const user = db.users.find(u => u.username === username);
 
   if (!user) {
-    // Dummy compare agar timing-attack tidak bisa deteksi user valid/tidak
     await bcrypt.compare(password, '$2b$10$dummyhashfortimingattackprevention00000000000000000000');
     return res.status(401).json({ error: 'Username atau password salah' });
   }
 
-  // Cek password: dukung hash bcrypt dan plaintext lama (migrasi otomatis)
   let passwordMatch = false;
   if (user.password.startsWith('$2')) {
-    // Sudah di-hash
     passwordMatch = await bcrypt.compare(password, user.password);
   } else {
-    // Masih plaintext — cek lalu migrate ke hash
     passwordMatch = (user.password === password);
     if (passwordMatch) {
       user.password = await bcrypt.hash(password, 10);
@@ -225,7 +263,6 @@ app.post('/api/login', loginLimiter, async (req, res) => {
     return res.status(401).json({ error: 'Username atau password salah' });
   }
 
-  // Cek isActive kelas untuk mahasiswa
   if (user.role === 'mhs') {
     const kelas = db.classes.find(c => c.id === user.classId);
     if (kelas && kelas.isActive === false) {
@@ -233,7 +270,6 @@ app.post('/api/login', loginLimiter, async (req, res) => {
     }
   }
 
-  // Single-device check
   if (activeSessions[username] && activeSessions[username] !== req.sessionID) {
     return res.status(403).json({ error: 'Akun sedang digunakan di perangkat lain!' });
   }
@@ -241,7 +277,7 @@ app.post('/api/login', loginLimiter, async (req, res) => {
   req.session.user = username;
   req.session.role = user.role;
   activeSessions[username] = req.sessionID;
-  heartbeatTimes[username] = Date.now(); // catat waktu login sebagai heartbeat awal
+  heartbeatTimes[username] = Date.now();
 
   const redirect = user.role === 'dosen' ? '/admin' : '/chat';
   res.json({ redirect });
@@ -257,13 +293,13 @@ app.post('/api/logout', (req, res) => {
   });
 });
 
-// ─── Heartbeat (client ping setiap 30 detik untuk mempertahankan status Online) ─
+// ─── Heartbeat ────────────────────────────────────────────────────────────────
 app.post('/api/heartbeat', requireAuth, (req, res) => {
   heartbeatTimes[req.session.user] = Date.now();
   res.json({ ok: true });
 });
 
-// ─── Beacon (dikirim via sendBeacon saat tab/browser ditutup) ─────────────────
+// ─── Beacon ───────────────────────────────────────────────────────────────────
 app.post('/api/beacon', requireAuth, (req, res) => {
   delete activeSessions[req.session.user];
   delete heartbeatTimes[req.session.user];
@@ -286,20 +322,18 @@ app.get('/admin', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'admin.html'));
 });
 
-// ─── Me (cek sesi aktif + validasi kelas untuk mhs) ──────────────────────────
+// ─── Me ───────────────────────────────────────────────────────────────────────
 app.get('/api/me', (req, res) => {
   if (!req.session || !req.session.user) {
     return res.status(401).json({ error: 'Belum login' });
   }
 
-  // Untuk mahasiswa: cek apakah kelasnya masih aktif
   if (req.session.role === 'mhs') {
     const db   = readDB();
     const user = db.users.find(u => u.username === req.session.user);
     if (user) {
       const kelas = db.classes.find(c => c.id === user.classId);
       if (kelas && kelas.isActive === false) {
-        // Hapus dari active sessions dan hancurkan sesi
         delete activeSessions[req.session.user];
         req.session.destroy(() => {});
         return res.status(403).json({ error: 'Kelas ditutup oleh Dosen.' });
@@ -310,13 +344,13 @@ app.get('/api/me', (req, res) => {
   res.json({ username: req.session.user, role: req.session.role });
 });
 
-// ─── Welcome config (semua user yang sudah login) ─────────────────────────────
+// ─── Welcome config ───────────────────────────────────────────────────────────
 app.get('/api/welcome', requireAuth, (req, res) => {
   const { welcomeTitle, welcomeDesc, suggestions, driveLink } = readConfig();
   res.json({ welcomeTitle, welcomeDesc, suggestions, driveLink });
 });
 
-// ─── Config routes (hanya dosen) ─────────────────────────────────────────────
+// ─── Config routes ────────────────────────────────────────────────────────────
 app.get('/api/config', requireAuth, requireDosen, (req, res) => {
   const config = readConfig();
   res.json(config);
@@ -341,7 +375,6 @@ app.post('/api/chat', requireAuth, async (req, res) => {
     const { messages } = req.body;
     const config = readConfig();
 
-    // ── Catat log aktivitas ──────────────────────────────────────────────────
     const lastUserMsg = [...messages].reverse().find(m => m.role === 'user');
     if (lastUserMsg) {
       const logs = readLogs();
@@ -409,12 +442,11 @@ app.post('/api/upload-materi', requireAuth, requireDosen, upload.single('materi'
 
     if (!text) return res.status(400).json({ error: 'PDF tidak mengandung teks yang dapat diekstrak' });
 
-    // Append ke knowledge.txt dengan separator
     const existing = fs.existsSync(KNOWLEDGE_PATH) ? fs.readFileSync(KNOWLEDGE_PATH, 'utf8').trim() : '';
     const separator = existing ? `\n\n--- ${req.file.originalname} ---\n` : `--- ${req.file.originalname} ---\n`;
     fs.writeFileSync(KNOWLEDGE_PATH, (existing ? existing + separator : separator) + text, 'utf8');
+    await uploadToGCS('knowledge.txt');
 
-    // Simpan metadata nama file
     const meta = readUploadsMeta();
     meta.push({ filename: req.file.originalname, uploadedAt: new Date().toISOString(), pages: numpages, chars: text.length });
     writeUploadsMeta(meta);
@@ -428,18 +460,19 @@ app.post('/api/upload-materi', requireAuth, requireDosen, upload.single('materi'
   }
 });
 
-// ─── Knowledge files (hanya dosen) ───────────────────────────────────────────
+// ─── Knowledge files ──────────────────────────────────────────────────────────
 app.get('/api/knowledge-files', requireAuth, requireDosen, (req, res) => {
   res.json(readUploadsMeta());
 });
 
 app.delete('/api/knowledge-files', requireAuth, requireDosen, (req, res) => {
   fs.writeFileSync(KNOWLEDGE_PATH, '', 'utf8');
+  uploadToGCS('knowledge.txt');
   writeUploadsMeta([]);
   res.json({ message: 'Semua materi berhasil dihapus.' });
 });
 
-// ─── User management (hanya dosen) ───────────────────────────────────────────
+// ─── User management ─────────────────────────────────────────────────────────
 app.post('/api/users', requireAuth, requireDosen, async (req, res) => {
   const { username, password, role, classId } = req.body;
 
@@ -470,7 +503,6 @@ app.post('/api/users', requireAuth, requireDosen, async (req, res) => {
   res.json({ message: `User '${username}' berhasil ditambahkan.` });
 });
 
-// ─── Delete user (hanya dosen, tidak bisa hapus akun role dosen) ─────────────
 app.delete('/api/users/:username', requireAuth, requireDosen, (req, res) => {
   const { username } = req.params;
   const db   = readDB();
@@ -484,7 +516,6 @@ app.delete('/api/users/:username', requireAuth, requireDosen, (req, res) => {
   res.json({ message: `User '${username}' berhasil dihapus.` });
 });
 
-// ─── Reset semua mhs di satu kelas ───────────────────────────────────────────
 app.post('/api/users/reset', requireAuth, requireDosen, (req, res) => {
   const { classId } = req.body;
   if (!classId) return res.status(400).json({ error: 'classId wajib diisi.' });
@@ -498,7 +529,6 @@ app.post('/api/users/reset', requireAuth, requireDosen, (req, res) => {
   res.json({ message: `${deleted} mahasiswa di kelas ini berhasil dihapus.` });
 });
 
-// ─── List users per kelas (hanya dosen) ──────────────────────────────────────
 app.get('/api/users', requireAuth, requireDosen, (req, res) => {
   const { classId } = req.query;
   const db = readDB();
@@ -508,7 +538,7 @@ app.get('/api/users', requireAuth, requireDosen, (req, res) => {
   res.json(users.map(u => ({ username: u.username, role: u.role, classId: u.classId })));
 });
 
-// ─── Class management (hanya dosen) ──────────────────────────────────────────
+// ─── Class management ────────────────────────────────────────────────────────
 app.get('/api/classes', requireAuth, requireDosen, (req, res) => {
   const db = readDB();
   res.json(db.classes);
@@ -562,7 +592,7 @@ app.delete('/api/classes/:id', requireAuth, requireDosen, (req, res) => {
   res.json({ message: `Kelas '${cls.name}' beserta seluruh mahasiswanya berhasil dihapus.` });
 });
 
-// ─── Log aktivitas (hanya dosen) ─────────────────────────────────────────────
+// ─── Log aktivitas ────────────────────────────────────────────────────────────
 app.get('/api/logs', requireAuth, requireDosen, (req, res) => {
   res.json(readLogs());
 });
@@ -572,7 +602,7 @@ app.delete('/api/logs', requireAuth, requireDosen, (req, res) => {
   res.json({ message: 'Log berhasil dibersihkan.' });
 });
 
-// ─── Live Status Monitor (hanya dosen) ───────────────────────────────────────
+// ─── Live Status Monitor ──────────────────────────────────────────────────────
 app.get('/api/status', requireAuth, requireDosen, (req, res) => {
   const db = readDB();
   const mhsList = db.users.filter(u => u.role === 'mhs');
@@ -590,7 +620,7 @@ app.get('/api/status', requireAuth, requireDosen, (req, res) => {
   res.json(result);
 });
 
-// ─── SSE Sound Events (mahasiswa subscribe) ───────────────────────────────────
+// ─── SSE Sound Events ─────────────────────────────────────────────────────────
 app.get('/api/sound-events', requireAuth, (req, res) => {
   const username = req.session.user;
   if (req.session.role !== 'mhs') return res.status(403).end();
@@ -602,7 +632,6 @@ app.get('/api/sound-events', requireAuth, (req, res) => {
 
   sseClients[username] = res;
 
-  // Heartbeat setiap 25 detik agar koneksi tidak putus
   const hb = setInterval(() => res.write(':ping\n\n'), 25000);
 
   req.on('close', () => {
@@ -611,9 +640,9 @@ app.get('/api/sound-events', requireAuth, (req, res) => {
   });
 });
 
-// ─── Trigger play sound (hanya dosen) ────────────────────────────────────────
+// ─── Trigger play sound ───────────────────────────────────────────────────────
 app.post('/api/play-sound', requireAuth, requireDosen, (req, res) => {
-  const { target } = req.body; // 'all' atau username spesifik
+  const { target } = req.body;
 
   let sent = 0;
   const sendEvent = (clientRes) => {
@@ -631,32 +660,17 @@ app.post('/api/play-sound', requireAuth, requireDosen, (req, res) => {
 });
 
 // ─── Google Drive placeholder ─────────────────────────────────────────────────
-// TODO: Integrasi Google Drive API
-//
-// Cara integrasi:
-// 1. Install: npm install googleapis
-// 2. Buat credentials di Google Cloud Console → OAuth 2.0 Client ID
-//    atau Service Account untuk akses server-to-server.
-// 3. Simpan credentials di .env: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
-//    GOOGLE_REDIRECT_URI, GOOGLE_REFRESH_TOKEN (untuk OAuth)
-//    atau path ke file service-account.json.
-// 4. Inisialisasi client:
-//    const { google } = require('googleapis');
-//    const drive = google.drive({ version: 'v3', auth: oAuth2Client });
-// 5. Gunakan drive.files.list(), drive.files.get(), drive.files.create(), dll.
-//
-// Endpoint ini bisa dipakai untuk:
-// - Upload materi (dosen) → drive.files.create()
-// - List file tersedia → drive.files.list()
-// - Download/akses file → drive.files.get()
 app.post('/api/drive', requireAuth, requireDosen, (req, res) => {
   res.status(501).json({ message: 'Google Drive integration belum diimplementasikan' });
 });
 
-// ─── Static files (login page, dll) ──────────────────────────────────────────
+// ─── Static files ─────────────────────────────────────────────────────────────
 app.use(express.static(path.join(__dirname, 'public')));
 
-app.listen(PORT, () => {
-  readConfig(); // pastikan config.json ada saat startup
-  console.log(`\n✅ Server berjalan di http://localhost:${PORT}\n`);
+// ─── Startup: sync dari GCS dulu, baru jalankan server ───────────────────────
+syncAllFromGCS().then(() => {
+  app.listen(PORT, () => {
+    readConfig();
+    console.log(`\n✅ Server berjalan di http://localhost:${PORT}\n`);
+  });
 });

@@ -11,6 +11,7 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@google-cloud/storage": "^7.21.0",
     "@google/genai": "^1.48.0",
     "@heyputer/puter.js": "^2.2.15",
     "bcryptjs": "^3.0.3",
